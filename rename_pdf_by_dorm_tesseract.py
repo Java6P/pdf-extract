@@ -4,14 +4,19 @@ import fitz
 import tempfile
 from PIL import Image
 import pytesseract
+import sys
 
-TESSERACT_PATH = r"C:\Program Files\Tesseract-OCR\tesseract.exe"
+if sys.stdout.encoding != 'utf-8':
+    sys.stdout.reconfigure(encoding='utf-8')
+
+TESSERACT_PATH = r"D:\Tesseract-OCR\tesseract.exe"
 
 class DormPDFRenamer:
     def __init__(self, folder_path, zoom=2.0, debug=False, tesseract_path=None):
         self.folder_path = folder_path
         self.zoom = zoom
         self.debug = debug
+        self.has_chinese_lang = False
         
         if tesseract_path:
             pytesseract.pytesseract.tesseract_cmd = tesseract_path
@@ -26,19 +31,20 @@ class DormPDFRenamer:
             if self.debug:
                 print(f"[初始化] Tesseract 可用语言: {langs}")
             
-            if 'chi_sim' not in langs:
-                print("\n[警告] 未检测到中文语言包 (chi_sim)")
-                print("请安装 Tesseract 时勾选 Chinese (Simplified) 语言包")
-                print("或从 https://github.com/tesseract-ocr/tessdata 下载 chi_sim.traineddata")
-                print("并放置到 Tesseract 的 tessdata 目录下\n")
+            if 'chi_sim' in langs:
+                self.has_chinese_lang = True
+                print("[OK] 检测到中文语言包 (chi_sim)")
+            else:
+                print("[警告] 未检测到中文语言包 (chi_sim)")
+                print("         将使用英文模式识别，可能影响中文识别")
+                print("         但宿舍号格式（如10#A220）仍可识别")
+                print("")
         except Exception as e:
-            print(f"\n[错误] Tesseract OCR 未正确配置: {e}")
-            print("\n请按以下步骤安装 Tesseract OCR:")
-            print("1. 下载 Tesseract OCR 安装包:")
-            print("   https://github.com/UB-Mannheim/tesseract/wiki")
-            print("2. 安装时勾选 Chinese (Simplified) 语言包")
-            print("3. 安装后如果脚本仍找不到，请修改脚本中的 TESSERACT_PATH 变量")
-            print("   或设置系统 PATH 环境变量\n")
+            print(f"[错误] Tesseract OCR 未正确配置: {e}")
+            print("")
+            print("请确认 Tesseract 已正确安装:")
+            print(f"  当前路径: {pytesseract.pytesseract.tesseract_cmd}")
+            print("")
             raise
     
     def extract_text_from_pdf(self, pdf_path):
@@ -73,14 +79,22 @@ class DormPDFRenamer:
         try:
             img = Image.open(img_path)
             
-            text = pytesseract.image_to_string(img, lang='chi_sim+eng')
+            if self.has_chinese_lang:
+                if self.debug:
+                    print("    使用中英文混合识别模式 (chi_sim+eng)")
+                text = pytesseract.image_to_string(img, lang='chi_sim+eng')
+            else:
+                if self.debug:
+                    print("    使用英文识别模式 (eng)")
+                text = pytesseract.image_to_string(img, lang='eng')
             
             if self.debug and text.strip():
                 print(f"    [调试] OCR识别到的文本:")
                 lines = text.strip().split('\n')
                 for i, line in enumerate(lines[:30]):
                     if line.strip():
-                        print(f"      {i+1}: {line.strip()}")
+                        safe_line = line.encode('ascii', errors='replace').decode('ascii')
+                        print(f"      {i+1}: {safe_line}")
             
             return text
         except Exception as e:
@@ -91,22 +105,98 @@ class DormPDFRenamer:
         if not text:
             return None
         
-        patterns = [
-            r'申报宿舍[:：\s]*([0-9]+#[A-Za-z]?[0-9]+)',
-            r'申报宿舍[:：\s]*([0-9]+[#号楼栋\-][A-Za-z]?[0-9]+)',
-            r'宿舍号?[:：\s]*([0-9]+#[A-Za-z]?[0-9]+)',
-            r'宿舍[:：\s]*([0-9]+[#号楼栋\-][A-Za-z]?[0-9]+)',
-            r'([0-9]+#[A-Za-z][0-9]+)',
-            r'([0-9]+号楼?[A-Za-z]?[0-9]+)',
-            r'([0-9]+[#\-][A-Za-z][0-9]+)',
+        if self.debug:
+            print(f"    [调试] 正在搜索宿舍号...")
+        
+        all_matches = []
+        
+        primary_patterns = [
+            (r'申报宿舍[:：\s]*([0-9]+#[A-Za-z]?[0-9]+)', "申报宿舍+#格式"),
+            (r'申报宿舍[:：\s]*([0-9]+[#号楼栋\-][A-Za-z]?[0-9]+)', "申报宿舍+分隔符"),
+            (r'宿舍号?[:：\s]*([0-9]+#[A-Za-z]?[0-9]+)', "宿舍号+#格式"),
+            (r'宿舍[:：\s]*([0-9]+[#号楼栋\-][A-Za-z]?[0-9]+)', "宿舍+分隔符"),
         ]
         
-        for pattern in patterns:
+        for pattern, desc in primary_patterns:
             match = re.search(pattern, text)
             if match:
                 if self.debug:
-                    print(f"    [调试] 匹配到模式 '{pattern}': {match.group(1)}")
+                    print(f"    [调试] 匹配到 '{desc}': {match.group(1)}")
                 return match.group(1)
+        
+        secondary_patterns = [
+            (r'([0-9]+#[A-Za-z][0-9]+)', "#格式 (如 10#A220)"),
+            (r'([0-9]+[#\-][A-Za-z][0-9]+)', "#或-格式"),
+            (r'([0-9]+号楼?[A-Za-z]?[0-9]+)', "号楼格式"),
+            (r'(?<![0-9])([1-9][0-9]?[#\-][A-Za-z][0-9]{3,4})(?![0-9])', "宿舍号模式 (如10-A220)"),
+        ]
+        
+        for pattern, desc in secondary_patterns:
+            matches = re.findall(pattern, text)
+            for m in matches:
+                if m and len(m) >= 5:
+                    if self.debug:
+                        print(f"    [调试] 找到候选 '{desc}': {m}")
+                    all_matches.append(m)
+        
+        if self.debug and all_matches:
+            print(f"    [调试] 尝试OCR错误修正模式...")
+        
+        ocr_error_patterns = [
+            (r'(?<![0-9])([1-9][0-9]?[A-Za-z]?[A-Za-z][0-9]{3,4})(?![0-9])', "OCR错误模式 (处理#被识别为N等)"),
+        ]
+        
+        for pattern, desc in ocr_error_patterns:
+            matches = re.findall(pattern, text)
+            for m in matches:
+                if m and len(m) >= 5:
+                    corrected = self._correct_ocr_error(m)
+                    if corrected:
+                        if self.debug:
+                            print(f"    [调试] 找到候选 '{desc}': {m} -> 修正为 {corrected}")
+                        all_matches.append(corrected)
+        
+        if all_matches:
+            filtered_matches = []
+            for m in all_matches:
+                if re.search(r'[#\-]', m):
+                    filtered_matches.append(m)
+            
+            if filtered_matches:
+                if self.debug:
+                    print(f"    [调试] 选择第一个匹配: {filtered_matches[0]}")
+                return filtered_matches[0]
+            
+            if self.debug:
+                print(f"    [调试] 选择第一个候选: {all_matches[0]}")
+            return all_matches[0]
+        
+        return None
+    
+    def _correct_ocr_error(self, text):
+        if not text:
+            return None
+        
+        match = re.match(r'^([1-9][0-9]?)([A-Za-z])([A-Za-z]?[0-9]{3,4})$', text)
+        if match:
+            building = match.group(1)
+            char1 = match.group(2)
+            rest = match.group(3)
+            
+            if char1 in ['N', 'H', 'K', 'X', 'M', 'W', 'U', 'V', 'I', 'L', 'O', 'S', 'T', 'Y', 'Z', 'Q']:
+                return f"{building}#{rest}"
+            
+            if char1 in ['A', 'B', 'C', 'D', 'E', 'F']:
+                if re.match(r'^[A-Za-z]', rest):
+                    return f"{building}#{char1}{rest}"
+                else:
+                    return f"{building}#{char1}{rest}"
+        
+        match = re.match(r'^([1-9][0-9]?)([A-Za-z][0-9]{3,4})$', text)
+        if match:
+            building = match.group(1)
+            room = match.group(2)
+            return f"{building}#{room}"
         
         return None
     
@@ -161,7 +251,8 @@ class DormPDFRenamer:
                     print(f"  警告: 未识别到宿舍号")
                     if self.debug and ocr_text:
                         print(f"    [调试] OCR文本片段:")
-                        print(ocr_text[:800])
+                        safe_text = ocr_text.encode('ascii', errors='replace').decode('ascii')
+                        print(safe_text[:800])
                     return None
                     
             finally:
